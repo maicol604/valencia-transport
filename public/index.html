@@ -4,7 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#ffffff">
-  <meta name="color-scheme" content="light">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      const saved = JSON.parse(localStorage.getItem('enruta-settings') || '{}');
+      const dark = saved.theme === 'dark' || (saved.theme === 'system' && matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    } catch { document.documentElement.dataset.theme = 'light'; }
+  </script>
   <meta name="description" content="Metro, Cercanías, EMT, Met Go y Valenbisi en un solo mapa: llegadas en directo y posición de tu transporte en València." data-i18n-content="Metro, Cercanías, EMT, Met Go y Valenbisi en un solo mapa: llegadas en directo y posición de tu transporte en València.">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -40,6 +47,7 @@
       <button id="locate" class="map-button" title="Centrar en mi ubicación" data-i18n-title="Centrar en mi ubicación" aria-label="Centrar en mi ubicación" data-i18n-aria-label="Centrar en mi ubicación"><span class="icon-target" aria-hidden="true"></span></button>
       <button id="fit" class="map-button" title="Centrar parada y vehículos" data-i18n-title="Centrar parada y vehículos" aria-label="Centrar parada y vehículos" data-i18n-aria-label="Centrar parada y vehículos"><span class="icon-fit" aria-hidden="true"></span></button>
       <button id="lines-toggle" class="map-button layers-button" aria-expanded="false" aria-controls="line-panel" title="Líneas y capas" data-i18n-title="Líneas y capas"><span class="icon-layers" aria-hidden="true"></span><span class="sr-only" data-i18n="Líneas">Líneas</span></button>
+      <button id="favorite-filter-quick" class="map-button favorite-filter-quick" aria-pressed="false" title="Solo mis paradas" aria-label="Solo mis paradas"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3-4.6-4.4 6.3-.9z"/></svg><span class="sr-only">Solo mis paradas</span></button>
     </div>
 
     <section id="line-panel" class="line-panel" hidden aria-label="Líneas y capas del mapa" data-i18n-aria-label="Líneas y capas">
@@ -48,6 +56,7 @@
       <div class="line-panel-options">
         <label class="switch"><input id="all-routes" type="checkbox"><span data-i18n="Mostrar toda la red">Mostrar toda la red</span></label>
         <label class="switch"><input id="context-stops" type="checkbox"><span data-i18n="Paradas de otras redes">Paradas de otras redes</span></label>
+        <label class="switch"><input id="favorite-filter-map" type="checkbox"><span data-i18n="Solo mis paradas">Solo mis paradas</span></label>
       </div>
       <button id="clear-line" class="text-button" data-i18n="Quitar selección">Quitar selección</button>
       <p id="route-progress" class="muted"></p>
@@ -73,6 +82,11 @@
     </div>
     <div class="settings-group">
       <label class="field"><span data-i18n="Idioma de la interfaz">Idioma de la interfaz</span><select id="language" aria-label="Idioma de la interfaz" data-i18n-aria-label="Idioma de la interfaz"><option value="es">Español</option><option value="en">English</option></select></label>
+      <div class="field theme-field"><span data-i18n="Tema de la interfaz">Tema de la interfaz</span><div id="theme" class="theme-segmented" role="group" aria-label="Tema de la interfaz" data-i18n-aria-label="Tema de la interfaz">
+        <button type="button" data-theme-value="light" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.5"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg><span data-i18n="Claro">Claro</span></button>
+        <button type="button" data-theme-value="dark" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.4A8.7 8.7 0 0 1 8.6 3.8 8.7 8.7 0 1 0 20.2 15.4Z"/></svg><span data-i18n="Oscuro">Oscuro</span></button>
+        <button type="button" data-theme-value="system" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path class="icon-fill" d="M12 4a8 8 0 0 1 0 16Z"/></svg><span data-i18n="Automático">Automático</span></button>
+      </div></div>
       <label class="switch"><input id="advanced-settings" type="checkbox"><span data-i18n="Mostrar configuración avanzada">Mostrar configuración avanzada</span></label>
       <div id="advanced-settings-panel" hidden>
         <label class="field"><span class="field-row"><span data-i18n="Velocidad para estimaciones">Velocidad para estimaciones</span> <span><output id="speed-value">12</output> km/h</span></span><input id="speed" type="range" min="6" max="60" step="1" value="12"></label>
@@ -80,9 +94,16 @@
       <label class="switch"><input id="animate" type="checkbox" checked><span data-i18n="Animar el avance de los vehículos">Animar el avance de los vehículos</span></label>
       <label class="field"><span class="field-row" data-i18n="Conexión de datos">Conexión de datos</span><select id="transport"><option value="auto" data-i18n="Automática">Automática</option><option value="direct" data-i18n="Directa · solo navegador">Directa · solo navegador</option><option value="proxy" data-i18n="Siempre por servidor">Siempre por servidor</option></select></label>
     </div>
+    <section class="settings-group routine-settings" aria-labelledby="routine-title">
+      <div class="settings-section-heading"><div><h3 id="routine-title" data-i18n="Mi rutina">Mi rutina</h3><p data-i18n="Tus paradas se guardan solo en este dispositivo.">Tus paradas se guardan solo en este dispositivo.</p></div><span class="local-badge" data-i18n="Local">Local</span></div>
+      <label class="switch"><input id="favorite-filter" type="checkbox"><span data-i18n="Mostrar solo mis paradas">Mostrar solo mis paradas</span></label>
+      <label class="switch"><input id="notifications" type="checkbox"><span data-i18n="Avisar cuando quede 1 minuto">Avisar cuando quede 1 minuto</span></label>
+      <p class="settings-hint" data-i18n="Los avisos funcionan con En ruta abierta, incluso minimizada, y para la parada consultada.">Los avisos funcionan con En ruta abierta, incluso minimizada, y para la parada consultada.</p>
+      <div id="favorite-list" class="favorite-list"></div>
+    </section>
     <details class="explanation">
       <summary data-i18n="Cómo se calculan las posiciones">Cómo se calculan las posiciones</summary>
-      <p data-i18n-html="&lt;b&gt;GPS&lt;/b&gt;: coordenadas y hora publicadas por Renfe. &lt;b&gt;Publicada&lt;/b&gt;: coordenadas Met Go sin hora GPS. &lt;b&gt;Estimada&lt;/b&gt;: tiempo de llegada × velocidad media, medido hacia atrás sobre el recorrido."><b>GPS</b>: coordenadas y hora publicadas por Renfe. <b>Publicada</b>: coordenadas Met Go sin hora GPS. <b>Estimada</b>: tiempo de llegada × velocidad media, medido hacia atrás sobre el recorrido.</p>
+      <p data-i18n-html="&lt;b&gt;GPS&lt;/b&gt;: coordenadas y hora publicadas por Renfe. &lt;b&gt;Publicada&lt;/b&gt;: coordenadas Met Go sin hora GPS. &lt;b&gt;Estimada&lt;/b&gt;: tiempo de llegada × velocidad media, medido hacia atrás sobre el recorrido; también se usa en Cercanías cuando no hay GPS."><b>GPS</b>: coordenadas y hora publicadas por Renfe. <b>Publicada</b>: coordenadas Met Go sin hora GPS. <b>Estimada</b>: tiempo de llegada × velocidad media, medido hacia atrás sobre el recorrido; también se usa en Cercanías cuando no hay GPS.</p>
       <p data-i18n="EMT y Cercanías se consultan cada 20 s; Met Go y Metrovalencia, cada 30 s; Valenbisi, cada minuto. Se ocultan datos con más de 90 s, horarios programados y posiciones fuera de cobertura.">EMT y Cercanías se consultan cada 20 s; Met Go y Metrovalencia, cada 30 s; Valenbisi, cada minuto. Se ocultan datos con más de 90 s, horarios programados y posiciones fuera de cobertura.</p>
     </details>
   </dialog>

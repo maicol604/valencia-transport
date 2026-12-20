@@ -5,6 +5,7 @@ import { providers } from './services/index.js';
 import { configureTransport } from './services/transport.js';
 import { glyphPath, glyphSVG } from './icons.js';
 import { applyDocumentTranslations, getLanguage, getLocale, setLanguage, t } from './i18n.js';
+import { loadProfile, saveProfile, toggleFavorite, isFavorite, favoritesFor, favoriteKey, dueArrivalAlerts } from './profile.js';
 
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
@@ -13,10 +14,12 @@ const sortLines = (a, b) => a.localeCompare(b, getLocale(), { numeric: true });
 const normalize = value => value.normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase();
 applyDocumentTranslations();
 $('#language').value = getLanguage();
+let profile = loadProfile(globalThis.localStorage);
+const notifiedArrivals = new Set();
 const state = {
   stops: [], lines: new Map(), models: new Map(), loading: new Map(), routeLayers: new Map(),
   stopLayers: new Map(), buses: new Map(), approaches: new Map(), selected: null, arrivals: [],
-  activeLine: null, allRoutes: false, sheetExpanded: false, speed: 12, advancedSettings: false, animate: !matchMedia('(prefers-reduced-motion: reduce)').matches,
+  activeLine: null, allRoutes: false, sheetExpanded: false, speed: 12, advancedSettings: false, theme: 'light', animate: !matchMedia('(prefers-reduced-motion: reduce)').matches,
   generation: 0, controller: null, poll: null, observedAt: null, lastError: '', busy: false,
   routeFailures: new Set(), source: 'direct', routeRefresh: 0,
   provider: providers.get('emt'), epoch: 0, networks: new Map(), contextStops: false, contextEpoch: 0,
@@ -90,6 +93,72 @@ map.on('click', event => {
 function toast(message, values = {}) {
   $('#toast').textContent = t(message, values); $('#toast').hidden = false;
   clearTimeout(toastTimeout); toastTimeout = setTimeout(() => { $('#toast').hidden = true; }, 6500);
+}
+
+function canPollArrivalAlerts() {
+  return profile.notifications && globalThis.Notification?.permission === 'granted' && state.selected && state.provider.kind !== 'bike';
+}
+
+async function showArrivalNotification(arrival, key) {
+  const stop = state.selected, provider = state.provider;
+  const target = new URL(location.href);
+  target.searchParams.set('provider', provider.id);
+  target.searchParams.set('stop', stop.id);
+  const options = {
+    body: `${arrival.line} → ${arrival.destination} · ${stop.name}`,
+    icon: new URL('./icons/icon-192.png', location.href).href,
+    badge: new URL('./icons/icon-192.png', location.href).href,
+    tag: key,
+    data: { url: target.href },
+  };
+  if ('serviceWorker' in navigator && isSecureContext) {
+    try {
+      const registration = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Service worker unavailable')), 1500)),
+      ]);
+      await registration.showNotification(t('Tu transporte está a punto de llegar'), options);
+      return;
+    } catch { /* Fall back to a window notification when the platform requires it. */ }
+  }
+  try {
+    const notification = new Notification(t('Tu transporte está a punto de llegar'), options);
+    notification.onclick = () => { window.focus(); notification.close(); };
+  } catch { /* The in-app alert remains available on restricted mobile browsers. */ }
+}
+
+function checkArrivalAlerts() {
+  if (!profile.notifications || !state.selected) return;
+  const due = dueArrivalAlerts(state.arrivals);
+  for (const arrival of due) {
+    const key = `${state.provider.id}:${state.selected.id}:${arrival.id}`;
+    if (notifiedArrivals.has(key)) continue;
+    notifiedArrivals.add(key);
+    const message = t('{line} llega a {stop} en 1 minuto', { line: arrival.line, stop: state.selected.name });
+    if (!document.hidden) toast(message);
+    if (globalThis.Notification?.permission === 'granted') void showArrivalNotification(arrival, key);
+  }
+  if (notifiedArrivals.size > 200) notifiedArrivals.clear();
+}
+
+async function setArrivalNotifications(enabled) {
+  if (!enabled) {
+    profile = saveProfile({ ...profile, notifications: false }, globalThis.localStorage);
+    notifiedArrivals.clear(); syncProfileControls();
+    if (document.hidden) clearTimeout(state.poll);
+    return;
+  }
+  let permission = globalThis.Notification?.permission || 'unsupported';
+  if (permission === 'default') {
+    try { permission = await Notification.requestPermission(); } catch { permission = 'denied'; }
+  }
+  if (permission === 'denied') {
+    profile = saveProfile({ ...profile, notifications: false }, globalThis.localStorage);
+    syncProfileControls(); toast('Los avisos del navegador están bloqueados. Revisa sus permisos.'); return;
+  }
+  profile = saveProfile({ ...profile, notifications: true }, globalThis.localStorage);
+  syncProfileControls(); checkArrivalAlerts();
+  toast(permission === 'granted' ? 'Avisos de llegada activados' : 'Avisos dentro de la app activados');
 }
 
 function connection(label, status = 'ok', values = {}) {
@@ -230,7 +299,7 @@ function updateStopNumberLabels() {
 const availabilityLevel = count => count == null ? 'var(--muted)' : count === 0 ? 'var(--bad)' : count <= 3 ? 'var(--warn)' : 'var(--ok)';
 const finite = value => Number.isFinite(value) ? value : null;
 const STAR = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2.8 2.8 5.8 6.3.9-4.6 4.4 1.1 6.3L12 17.2l-5.6 3 1.1-6.3-4.6-4.4 6.3-.9z"/></svg>';
-let renderedBikesKey = '';
+let renderedBikesKey = '', renderedArrivalsKey = '';
 function bikeRating(bike) {
   // A bike without any user rating is unrated, not badly rated.
   if (bike.rating == null || bike.ratingCount === 0) return { level: null, tone: 'none', label: t('Sin valoraciones') };
@@ -290,11 +359,63 @@ function clearStopTooltip(marker) {
   marker.closeTooltip?.();
 }
 
+function visibleStops(stops, providerId) {
+  if (!profile.onlyFavorites) return stops;
+  const saved = new Set(favoritesFor(profile, providerId).map(favorite => favorite.id));
+  return stops.filter(stop => saved.has(stop.id));
+}
+
+function syncProfileControls() {
+  $('#favorite-filter').checked = profile.onlyFavorites;
+  $('#favorite-filter-map').checked = profile.onlyFavorites;
+  const quickFilter = $('#favorite-filter-quick');
+  quickFilter.setAttribute('aria-pressed', String(profile.onlyFavorites));
+  const quickLabel = t(profile.onlyFavorites ? 'Mostrar todas las paradas' : 'Solo mis paradas');
+  quickFilter.setAttribute('aria-label', quickLabel);
+  quickFilter.title = quickLabel;
+  $('#notifications').checked = profile.notifications;
+}
+
+function renderFavoriteList() {
+  const favorites = [...profile.favorites].sort((a, b) => b.savedAt - a.savedAt);
+  $('#favorite-list').innerHTML = favorites.length ? favorites.map(favorite => {
+    const provider = providers.get(favorite.provider);
+    if (!provider) return '';
+    return `<div class="favorite-row"><button class="favorite-open" data-open-favorite data-provider-id="${escape(favorite.provider)}" data-stop-id="${escape(favorite.id)}"><span class="favorite-provider" style="${providerStyle(provider)}">${glyphSVG(provider.glyph)}</span><span><strong>${escape(favorite.name)}</strong><small>${escape(provider.name)} · ${escape(favorite.id)}</small></span></button><button class="favorite-remove icon-button ghost" data-remove-favorite data-provider-id="${escape(favorite.provider)}" data-stop-id="${escape(favorite.id)}" aria-label="${escape(t('Quitar {name} de mis paradas', { name: favorite.name }))}">✕</button></div>`;
+  }).join('') : `<p class="favorite-empty">${t('Aún no tienes paradas guardadas. Abre una parada y pulsa la estrella.')}</p>`;
+}
+
+function refreshStopVisibility() {
+  showStops();
+  networkCount();
+  if ($('#search').value.trim()) searchStops();
+  showContextStops();
+  updateLayers();
+}
+
+function setOnlyFavorites(enabled) {
+  profile = saveProfile({ ...profile, onlyFavorites: enabled }, globalThis.localStorage);
+  syncProfileControls();
+  if (enabled && state.selected && !isFavorite(profile, state.provider.id, state.selected.id)) clearSelection();
+  if (!state.selected) renderIdle();
+  refreshStopVisibility();
+}
+
+function toggleSelectedFavorite() {
+  if (!state.selected) return;
+  const saved = isFavorite(profile, state.provider.id, state.selected.id);
+  profile = saveProfile(toggleFavorite(profile, state.provider.id, state.selected), globalThis.localStorage);
+  syncProfileControls(); renderFavoriteList();
+  if (saved && profile.onlyFavorites) clearSelection(); else renderStop();
+  refreshStopVisibility();
+  toast(saved ? 'Parada eliminada de tu rutina' : 'Parada guardada en tu rutina');
+}
+
 function showStops() {
   stopGroup.eachLayer(clearStopTooltip);
   stopGroup.clearLayers(); state.stopLayers.clear();
   if (stopRenderer._container) stopRenderer._container.style.pointerEvents = state.provider.kind === 'train' && !state.contextStops ? 'none' : 'auto';
-  for (const stop of state.stops) {
+  for (const stop of visibleStops(state.stops, state.provider.id)) {
     const marker = stopMarker(stop, state.provider);
     marker.on('click', () => selectStop(stop));
     marker.addTo(stopGroup); state.stopLayers.set(stop.id, marker);
@@ -328,7 +449,7 @@ async function showContextStops() {
       const network = state.networks.get(provider.id) || await provider.getNetwork();
       state.networks.set(provider.id, network);
       if (generation !== state.contextEpoch || !state.contextStops) return;
-      for (const stop of network.stops) {
+      for (const stop of visibleStops(network.stops, provider.id)) {
         stopMarker(stop, provider).on('click', () => switchProvider(provider.id, stop.id)).addTo(contextGroup);
       }
       updateStopNumberLabels();
@@ -380,34 +501,43 @@ function clearSelection() {
 
 function renderIdle() {
   const provider = state.provider;
-  $('#stop-panel').innerHTML = `<div class="idle"><span class="idle-icon" style="${providerStyle(provider)}" aria-hidden="true">${glyphSVG(provider.glyph)}</span><div><strong>${t(provider.kind === 'bike' ? 'Elige una estación' : 'Elige una parada')}</strong><p>${t('Tócala en el mapa o búscala por nombre o número.')}</p></div></div>`;
+  const filtered = profile.onlyFavorites;
+  const empty = filtered && favoritesFor(profile, provider.id).length === 0;
+  const title = empty ? 'No tienes paradas guardadas aquí' : filtered ? 'Elige una de tus paradas' : provider.kind === 'bike' ? 'Elige una estación' : 'Elige una parada';
+  const hint = empty ? 'Desactiva el filtro y guarda tus paradas habituales con la estrella.' : filtered ? 'Solo se muestran las paradas de tu rutina en esta red.' : 'Tócala en el mapa o búscala por nombre o número.';
+  $('#stop-panel').innerHTML = `<div class="idle"><span class="idle-icon" style="${providerStyle(provider)}" aria-hidden="true">${glyphSVG(provider.glyph)}</span><div><strong>${t(title)}</strong><p>${t(hint)}</p></div></div>`;
 }
 
 function schedulePoll() {
   clearTimeout(state.poll);
-  if (!document.hidden && state.selected) state.poll = setTimeout(refreshArrivals, state.provider.interval);
+  if (state.selected && (!document.hidden || canPollArrivalAlerts())) state.poll = setTimeout(refreshArrivals, state.provider.interval);
 }
 
 async function refreshArrivals() {
-  if (state.busy || !state.selected || document.hidden) return;
+  if (state.busy || !state.selected || (document.hidden && !canPollArrivalAlerts())) return;
   const generation = state.generation, stop = state.selected, provider = state.provider;
+  const hidden = document.hidden;
   state.busy = true; state.controller = new AbortController();
-  connection('Actualizando', 'loading'); renderStop();
+  if (!hidden) { connection('Actualizando', 'loading'); renderStop(); }
   try {
     const incoming = await provider.getArrivals(stop, state.controller.signal);
     if (generation !== state.generation) return;
     state.arrivals = reconcileArrivals(state.arrivals, incoming);
     state.observedAt = Date.now(); state.lastError = '';
-    // Render the ETA immediately; geographic requests may complete independently.
-    syncBuses(); updateLayers();
-    // Geometry cannot delay the realtime polling clock or hide already-published GPS.
-    loadStopRoutes(provider, stop, generation, incoming, state.controller.signal);
-    connection('En directo · {name}{proxy}', 'ok', { name: provider.name, proxy: state.source === 'proxy' ? ' · proxy' : '' });
+    checkArrivalAlerts();
+    if (!hidden) {
+      // Render the ETA immediately; geographic requests may complete independently.
+      syncBuses(); updateLayers();
+      // Geometry cannot delay the realtime polling clock or hide already-published GPS.
+      loadStopRoutes(provider, stop, generation, incoming, state.controller.signal);
+      connection('En directo · {name}{proxy}', 'ok', { name: provider.name, proxy: state.source === 'proxy' ? ' · proxy' : '' });
+    }
   } catch (error) {
     if (generation !== state.generation || state.controller.signal.aborted) return;
-    state.lastError = error.message; connection('Sin actualización', 'error');
+    state.lastError = error.message;
+    if (!document.hidden) connection('Sin actualización', 'error');
   } finally {
-    if (generation === state.generation) { state.busy = false; renderStop(); schedulePoll(); }
+    if (generation === state.generation) { state.busy = false; if (!document.hidden) renderStop(); schedulePoll(); }
   }
 }
 
@@ -577,10 +707,13 @@ function etaLabel(arrival) {
 }
 
 function networkCount() {
-  const stopCount = state.stops.length.toLocaleString(getLocale());
+  const visible = visibleStops(state.stops, state.provider.id).length;
+  const stopCount = visible.toLocaleString(getLocale());
+  const total = state.stops.length.toLocaleString(getLocale());
   $('#network-count').textContent = state.provider.kind === 'bike'
     ? t('{count} estaciones', { count: stopCount })
     : t('{stops} paradas · {lines} líneas', { stops: stopCount, lines: state.lines.size.toLocaleString(getLocale()) });
+  if (profile.onlyFavorites) $('#network-count').textContent += ` ${t('de {total} totales', { total })}`;
 }
 
 function providerDescription(provider) {
@@ -588,7 +721,7 @@ function providerDescription(provider) {
     emt: 'Previsiones SAE en directo con posiciones estimadas según el tiempo de llegada.',
     atmv: 'Previsiones de Met Go y coordenadas del vehículo cuando están publicadas. La fuente no indica la hora de esas coordenadas; en caso contrario, se estima la posición.',
     metro: 'Próximas llegadas del panel de estación de Metrovalencia. Las posiciones son estimadas, no GPS; el destino permite determinar el sentido cuando la geometría lo permite.',
-    cercanias: 'GPS de Renfe con hora de medición. Solo se muestran trenes cuyo recorrido pasa por la estación seleccionada; la previsión aparece únicamente cuando Renfe la publica.',
+    cercanias: 'GPS de Renfe cuando está disponible. Si falta, la previsión y el recorrido publicado permiten estimar la posición del tren.',
     valenbisi: 'Disponibilidad de bicicletas y anclajes libres en las estaciones.',
   };
   return t(descriptions[provider.id] || provider.description);
@@ -600,7 +733,9 @@ function renderStop() {
   const bike = state.provider.kind === 'bike';
   const toggleLabel = t(state.sheetExpanded ? 'Ocultar' : bike ? 'Disponibilidad' : 'Llegadas');
   const stopCode = bike ? t('Estación · {provider}', { provider: state.provider.name }) : t('Parada {id} · {provider}', { id: escape(stop.id), provider: state.provider.name });
-  const heading = `<div class="stop-heading"><span class="stop-symbol" style="${providerStyle(state.provider)}" aria-hidden="true">${glyphSVG(state.provider.glyph)}</span><div class="stop-heading-copy"><span class="stop-code">${stopCode}</span><h2 id="stop-name">${escape(stop.name)}</h2></div><div class="stop-actions"><button id="stop-panel-toggle" class="sheet-toggle" aria-expanded="${state.sheetExpanded}" aria-controls="arrival-content"><span>${toggleLabel}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button><button id="stop-close" class="sheet-toggle" aria-label="${t('Cerrar')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7 7 17"/></svg></button></div></div>`;
+  const favorite = isFavorite(profile, state.provider.id, stop.id);
+  const favoriteLabel = t(favorite ? 'Quitar de mis paradas' : 'Guardar en mis paradas');
+  const heading = `<div class="stop-heading"><span class="stop-symbol" style="${providerStyle(state.provider)}" aria-hidden="true">${glyphSVG(state.provider.glyph)}</span><div class="stop-heading-copy"><span class="stop-code">${stopCode}</span><h2 id="stop-name">${escape(stop.name)}</h2></div><div class="stop-actions"><button id="stop-favorite" class="sheet-toggle favorite-button${favorite ? ' is-favorite' : ''}" aria-pressed="${favorite}" aria-label="${favoriteLabel}" title="${favoriteLabel}">${STAR}</button><button id="stop-panel-toggle" class="sheet-toggle" aria-expanded="${state.sheetExpanded}" aria-controls="arrival-content"><span>${toggleLabel}</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></button><button id="stop-close" class="sheet-toggle" aria-label="${t('Cerrar')}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7 7 17"/></svg></button></div></div>`;
   const updateInfo = `<div class="update-info"><span id="updated-age">${t(state.observedAt ? 'Actualizado ahora' : 'Esperando datos')}</span><span>${t('Cada {seconds} s', { seconds: state.provider.interval / 1000 })}</span></div>`;
   const refresh = `<button id="refresh" class="text-button" ${state.busy ? 'disabled' : ''} aria-label="${t('Actualizar')}">${t('Actualizar')}</button>`;
   if (bike) {
@@ -628,6 +763,9 @@ function renderStop() {
     return;
   }
   const arrivals = state.arrivals.filter(a => !state.activeLine || a.line === state.activeLine);
+  const arrivalsKey = arrivals.map(arrival => arrival.id).join(',');
+  const arrivalsEntering = arrivals.length > 0 && arrivalsKey !== renderedArrivalsKey;
+  if (arrivals.length) renderedArrivalsKey = arrivalsKey;
   const next = arrivals[0];
   const routeStyle = line => `--route-color:${color(line)};--route-ink:${contrastColor(color(line))}`;
   const summary = next
@@ -640,9 +778,9 @@ function renderStop() {
     <div id="arrival-content" class="arrival-content">
     <div class="section-heading"><h3>${t('Próximas llegadas')}${state.activeLine ? ` · ${escape(state.activeLine)}` : ''}</h3>${refresh}</div>
     ${state.lastError ? `<div class="notice error" role="alert">${escape(state.lastError)}${state.observedAt ? `<br>${t('Se muestra la última consulta; las posiciones caducan a los 90 s.')}` : ''}</div>` : ''}
-    <div class="arrival-list">${arrivals.map(arrival => {
+    <div class="arrival-list${arrivalsEntering ? ' is-entering' : ''}">${arrivals.map((arrival, index) => {
       const position = arrivalPosition(arrival);
-      return `<article class="arrival-card" style="${routeStyle(arrival.line)}" data-arrival="${escape(arrival.id)}"><div class="arrival-main"><span class="route-badge">${escape(arrival.line)}</span><div class="arrival-destination">${escape(arrival.destination)}${arrival.occupancy ? `<small>${t('Ocupación: {occupancy}', { occupancy: escape(arrival.occupancy) })}</small>` : arrival.platform ? `<small>${t('Andén {platform}', { platform: escape(arrival.platform) })}</small>` : ''}</div><span class="eta">${etaLabel(arrival)}</span></div><div class="arrival-meta"><span data-position-note>${position ? positionNote(arrival) : reason(arrival)}</span><button data-bus="${escape(arrival.id)}" ${position ? '' : 'hidden'}>${t('Ver en mapa')}</button></div></article>`;
+      return `<article class="arrival-card" style="${routeStyle(arrival.line)};--i:${index}" data-arrival="${escape(arrival.id)}"><div class="arrival-main"><span class="route-badge">${escape(arrival.line)}</span><div class="arrival-destination">${escape(arrival.destination)}${arrival.occupancy ? `<small>${t('Ocupación: {occupancy}', { occupancy: escape(arrival.occupancy) })}</small>` : arrival.platform ? `<small>${t('Andén {platform}', { platform: escape(arrival.platform) })}</small>` : ''}</div><span class="eta">${etaLabel(arrival)}</span></div><div class="arrival-meta"><span data-position-note>${position ? positionNote(arrival) : reason(arrival)}</span><button data-bus="${escape(arrival.id)}" ${position ? '' : 'hidden'}>${t('Ver en mapa')}</button></div></article>`;
     }).join('') || (!state.lastError ? `<div class="empty-state"><p>${t(state.busy ? 'Consultando las próximas llegadas…' : state.activeLine ? 'Sin previsiones para esta línea.' : 'La fuente no publica llegadas para esta parada ahora mismo.')}</p></div>` : '')}</div>
     ${updateInfo}</div>`;
   $('#workspace').classList.toggle('is-stop-expanded', state.sheetExpanded);
@@ -685,9 +823,9 @@ function searchStops() {
   const query = normalize($('#search').value.trim());
   const results = $('#search-results');
   if (!query) { results.hidden = true; return; }
-  const matches = state.stops.filter(stop => stop.id.includes(query) || normalize(stop.name).includes(query))
+  const matches = visibleStops(state.stops, state.provider.id).filter(stop => stop.id.includes(query) || normalize(stop.name).includes(query))
     .sort((a, b) => (b.id === query) - (a.id === query) || a.name.localeCompare(b.name, getLocale())).slice(0, 12);
-  results.innerHTML = matches.map(stop => `<button class="search-result" data-stop="${escape(stop.id)}" style="${providerStyle(state.provider)}"><strong>${state.provider.kind === 'bike' ? glyphSVG('bike') : escape(stop.id)}</strong><span>${escape(stop.name)}</span></button>`).join('') || `<p>${t('No encontramos esa parada.')}</p>`;
+  results.innerHTML = matches.map(stop => `<button class="search-result" data-stop="${escape(stop.id)}" style="${providerStyle(state.provider)}"><strong>${state.provider.kind === 'bike' ? glyphSVG('bike') : escape(stop.id)}</strong><span>${escape(stop.name)}</span>${isFavorite(profile, state.provider.id, stop.id) ? `<i class="search-favorite" aria-label="${t('Guardada en tu rutina')}">${STAR}</i>` : ''}</button>`).join('') || `<p>${t('No encontramos esa parada.')}</p>`;
   results.hidden = false;
 }
 
@@ -703,6 +841,26 @@ document.addEventListener('keydown', event => {
 document.addEventListener('click', event => {
   if (event.target.closest('#stop-panel-toggle') || event.target.closest('[data-expand]')) { setStopPanelExpanded(!state.sheetExpanded); return; }
   if (event.target.closest('#stop-close')) { clearSelection(); return; }
+  if (event.target.closest('#stop-favorite')) { toggleSelectedFavorite(); return; }
+  const openFavorite = event.target.closest('[data-open-favorite]');
+  if (openFavorite) {
+    const providerId = openFavorite.dataset.providerId, stopId = openFavorite.dataset.stopId;
+    $('#settings').close();
+    if (providerId !== state.provider.id) switchProvider(providerId, stopId);
+    else selectStop(state.stops.find(stop => stop.id === stopId));
+    return;
+  }
+  const removeFavorite = event.target.closest('[data-remove-favorite]');
+  if (removeFavorite) {
+    const providerId = removeFavorite.dataset.providerId, stopId = removeFavorite.dataset.stopId;
+    profile = saveProfile({ ...profile, favorites: profile.favorites.filter(favorite => favoriteKey(favorite.provider, favorite.id) !== favoriteKey(providerId, stopId)) }, globalThis.localStorage);
+    renderFavoriteList();
+    if (state.selected && state.provider.id === providerId && state.selected.id === stopId) {
+      if (profile.onlyFavorites) clearSelection(); else renderStop();
+    }
+    refreshStopVisibility(); toast('Parada eliminada de tu rutina');
+    return;
+  }
   const mode = event.target.closest('[data-provider]');
   if (mode) { if (mode.dataset.provider !== state.provider.id) switchProvider(mode.dataset.provider); return; }
   if (!event.target.closest('.topbar')) $('#search-results').hidden = true;
@@ -746,12 +904,13 @@ $('#clear-line').addEventListener('click', () => { state.activeLine = null; rend
 function toggleLines(open) { $('#line-panel').hidden = !open; $('#lines-toggle').setAttribute('aria-expanded', String(open)); }
 $('#lines-toggle').addEventListener('click', () => toggleLines($('#line-panel').hidden));
 $('#lines-close').addEventListener('click', () => toggleLines(false));
-$('#settings-open').addEventListener('click', () => $('#settings').showModal());
+$('#settings-open').addEventListener('click', () => { syncProfileControls(); renderFavoriteList(); $('#settings').showModal(); });
 $('#settings').addEventListener('click', event => { if (event.target === $('#settings')) { const r = event.target.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) event.target.close(); } });
 $('#language').addEventListener('change', event => {
   setLanguage(event.target.value);
   applyDocumentTranslations();
-  renderLineList();
+  syncProfileControls();
+  renderLineList(); renderFavoriteList();
   if (state.selected) renderStop(); else renderIdle();
   if ($('#search').value.trim()) searchStops();
   if (state.stops.length) networkCount();
@@ -816,8 +975,13 @@ sheet.addEventListener('pointerup', event => {
 });
 sheet.addEventListener('pointercancel', () => { dragStart = null; sheet.classList.remove('is-dragging', 'is-drag-expanding'); sheet.style.removeProperty('height'); });
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) clearTimeout(state.poll);
-  else { if (!state.busy) refreshArrivals(); if (Date.now() - state.routeRefresh > 600000 && !state.loading.size) loadAllRoutes(); }
+  if (document.hidden) {
+    if (!canPollArrivalAlerts()) clearTimeout(state.poll);
+    else if (!state.busy) refreshArrivals();
+  } else {
+    if (!state.busy) refreshArrivals();
+    if (Date.now() - state.routeRefresh > 600000 && !state.loading.size) loadAllRoutes();
+  }
 });
 window.addEventListener('online', () => { if (state.stops.length) refreshArrivals(); else initialize(); });
 window.addEventListener('offline', () => connection('Sin conexión', 'error'));
@@ -825,21 +989,37 @@ setInterval(() => {
   if (!document.hidden && state.lines.size && !state.loading.size && Date.now() - state.routeRefresh >= 600000) loadAllRoutes();
 }, 60000);
 
+const themeMedia = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme(theme) {
+  state.theme = ['light', 'dark', 'system'].includes(theme) ? theme : 'light';
+  const dark = state.theme === 'dark' || (state.theme === 'system' && themeMedia.matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  document.querySelector('meta[name="theme-color"]').content = dark ? '#151f28' : '#ffffff';
+  for (const button of document.querySelectorAll('#theme [data-theme-value]')) button.setAttribute('aria-pressed', String(button.dataset.themeValue === state.theme));
+}
+themeMedia.addEventListener('change', () => { if (state.theme === 'system') applyTheme('system'); });
+$('#theme').addEventListener('click', event => {
+  const button = event.target.closest('[data-theme-value]');
+  if (button) { applyTheme(button.dataset.themeValue); saveSettings(); }
+});
+
 function saveSettings() {
-  try { localStorage.setItem('enruta-settings', JSON.stringify({ speed: state.speed, advancedSettings: state.advancedSettings, animate: state.animate, transport: $('#transport').value })); } catch { /* Storage may be disabled. */ }
+  try { localStorage.setItem('enruta-settings', JSON.stringify({ speed: state.speed, advancedSettings: state.advancedSettings, theme: state.theme, animate: state.animate, transport: $('#transport').value })); } catch { /* Storage may be disabled. */ }
 }
 try {
   const stored = JSON.parse(localStorage.getItem('enruta-settings') || '{}');
-  if (stored.speed >= 6 && stored.speed <= 30) state.speed = Number(stored.speed);
+  if (stored.speed >= 6 && stored.speed <= 60) state.speed = Number(stored.speed);
   if (typeof stored.advancedSettings === 'boolean') state.advancedSettings = stored.advancedSettings;
+  if (['light', 'dark', 'system'].includes(stored.theme)) state.theme = stored.theme;
   if (typeof stored.animate === 'boolean') state.animate = stored.animate;
   if (['auto', 'direct', 'proxy'].includes(stored.transport)) $('#transport').value = stored.transport;
 } catch { /* Use defaults if storage is unavailable. */ }
-$('#speed').value = state.speed; $('#speed-value').value = state.speed; $('#advanced-settings').checked = state.advancedSettings; $('#animate').checked = state.animate; updateAdvancedSettings();
+$('#speed').value = state.speed; $('#speed-value').value = state.speed; $('#advanced-settings').checked = state.advancedSettings; $('#animate').checked = state.animate; applyTheme(state.theme); updateAdvancedSettings();
 setTransport($('#transport').value, source => { state.source = source; });
 configureTransport($('#transport').value, source => { state.source = source; });
 
 setInterval(() => {
+  checkArrivalAlerts();
   if (!state.selected || document.hidden) return;
   if (state.observedAt) {
     const age = Math.floor((Date.now() - state.observedAt) / 1000);
@@ -921,6 +1101,11 @@ async function switchProvider(id, stopId) {
 $('#modebar').style.setProperty('--modes', providers.size);
 $('#modebar').innerHTML = ['metro', 'emt', 'atmv', 'cercanias', 'valenbisi'].map(id => providers.get(id)).map(p => `<button class="mode-tab" data-provider="${p.id}" aria-pressed="false" aria-label="${escape(p.name)}" style="--mode-color:${p.color};--mode-ink:${p.ink || '#fff'}"><span class="mode-icon">${glyphSVG(p.glyph)}</span><span>${escape(p.short || p.name)}</span></button>`).join('');
 $('#context-stops').addEventListener('change', event => { state.contextStops = event.target.checked; showContextStops(); });
+$('#favorite-filter').addEventListener('change', event => setOnlyFavorites(event.target.checked));
+$('#favorite-filter-map').addEventListener('change', event => setOnlyFavorites(event.target.checked));
+$('#favorite-filter-quick').addEventListener('click', () => setOnlyFavorites(!profile.onlyFavorites));
+$('#notifications').addEventListener('change', event => setArrivalNotifications(event.target.checked));
+syncProfileControls(); renderFavoriteList();
 
 if ('serviceWorker' in navigator && isSecureContext) addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
 let installPrompt = null;

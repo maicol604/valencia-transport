@@ -72,8 +72,10 @@ El historial de Valenbisi se recoge desde el backend en un proceso separado del 
 - Elegir español o inglés en los ajustes de la interfaz.
 - Mostrar líneas de una red y, opcionalmente, paradas de otras redes para facilitar transbordos.
 - Centrar la vista en la parada, vehículos disponibles o ubicación del dispositivo, si el usuario concede permiso.
-- Instalarse como PWA; guarda recursos de la aplicación y algunas teselas ya visitadas para facilitar la carga posterior.
+- Instalarse como PWA; guarda recursos de la aplicación y reutiliza las teselas visitadas del área de València y Cercanías durante siete días, con un máximo de 1600 y respaldo sin conexión.
 - Elegir conexión automática, directa desde el navegador o mediante el servidor; ajustar velocidad de estimación y animaciones.
+- Guardar paradas habituales por operador, filtrar el mapa y la búsqueda con «Mi rutina» o con la estrella de los controles flotantes y recibir un aviso cuando quede un minuto en la parada consultada.
+- Elegir tema claro, oscuro o sincronizado con el sistema desde un selector visual con iconos. Las preferencias, paradas y avisos se guardan localmente en el navegador.
 
 La ubicación del dispositivo solo centra el mapa y no se envía al backend. La geolocalización del navegador requiere `localhost` o HTTPS.
 
@@ -86,7 +88,7 @@ El selector permite cambiar entre EMT, ATMV / Met Go, Metrovalencia (metro y tra
 | EMT | Previsiones SAE | Estimada sobre recorrido vigente | 20 s |
 | ATMV / Met Go | Previsiones y ocupación; algunas incluyen coordenadas de vehículo | Coordenadas publicadas cuando existen; estimación sobre recorrido en los demás casos | 30 s |
 | Metrovalencia | Próximas llegadas de la ficha pública de estación | Estimada sobre geometría del mapa y destino del servicio | 30 s |
-| Cercanías | GTFS-RT VehiclePositions y TripUpdates de Renfe | GPS publicado, con hora de medición | 20 s |
+| Cercanías | GTFS-RT VehiclePositions y TripUpdates de Renfe | GPS publicado cuando existe; estimación ETA + recorrido cuando falta o no es reciente | 20 s |
 | Valenbisi | Estaciones, bicicletas y anclajes disponibles | Estación fija; no es una posición de vehículo | 60 s |
 
 **No todas las fuentes proporcionan una posición real verificable.** Las tarjetas distinguen `GPS`, `Posición publicada · hora GPS no indicada` y `Estimación`. Las coordenadas de Met Go no incluyen timestamp de medición: una consulta reciente no garantiza que esas coordenadas también lo sean. Los puntos publicados se mantienen en su última ubicación y cambian con la siguiente consulta; solo las estimaciones avanzan continuamente entre consultas.
@@ -121,7 +123,8 @@ Valenbisi usa la API de JCDecaux si se configura `VALENBISI_API_KEY`; si no, o s
 - «Centrar parada y buses» encuadra las posiciones de la selección; la ubicación se actualiza en segundo plano tras conceder permiso y el localizador solo centra el mapa.
 - El mapa se puede girar con dos dedos; aparece una brújula para volver al norte. En móvil, la ficha también se expande o contrae con un gesto vertical.
 - Met Go indica «Sin servicio hoy» solo cuando su fuente confirma que una línea no opera. EMT, Metrovalencia y Cercanías no publican aquí calendarios suficientes para confirmar ese estado.
-- Configuración: velocidad media de 6–60 km/h para posiciones estimadas, animación y conexión directa/automática/proxy.
+- Configuración: velocidad media de 6–60 km/h para posiciones estimadas, animación, tema claro/oscuro/automático y conexión directa/automática/proxy.
+- «Mi rutina» guarda hasta 200 paradas en `localStorage`, sin cuenta ni sincronización. El filtro se aplica al mapa, las paradas superpuestas y la búsqueda. Los avisos de un minuto usan notificaciones del service worker si se concede permiso y un aviso interno como respaldo; se refieren a la parada consultada y siguen consultando llegadas con En ruta abierta aunque esté minimizada. No funcionan con la aplicación cerrada y el sistema operativo puede limitar la actividad en segundo plano.
 - Interfaz clara centrada en el mapa, adaptable a móvil, con navegación por teclado y respeto a la preferencia de movimiento reducido.
 
 `HOST=0.0.0.0 PORT=3000 npm start` permite acceso desde otros dispositivos de tu red; la geolocalización del navegador requiere HTTPS o localhost.
@@ -296,6 +299,7 @@ public/js/api.js         Reexportación de compatibilidad para EMT
 public/js/services/     Un adaptador de frontend por operador y transporte compartido
 public/js/arrivals.js    Parsing, horas de Madrid y emparejamiento de llegadas
 public/js/i18n.js        Traducciones de la interfaz al español e inglés
+public/js/profile.js     Perfil local, paradas guardadas y umbral de avisos
 public/js/geo.js         Recorridos, sentidos, distancias e interpolación
 public/js/app.js         Mapa, interfaz, selección, polling y animación
 server.mjs              Servidor estático y gateway sin lógica de operadores

@@ -62,7 +62,7 @@ export const metro = {
     const lines = [...publicLines].map(([id, line]) => ({ id, name: `${['4', '6', '8', '10'].includes(id) ? 'Tram' : 'Metro'} · Line ${id}`, color: metroLineColor(id, line.color), features: Object.entries(paths).filter(([key]) => colors[key] === line.color).map(([, points]) => ({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: points.map(p => [p.lng, p.lat]) } })) }));
     network = { stops, lines }; return network;
   }),
-  async getModels(item) { return [shapeModel(item.features, network.stops.filter(s => s.lines.includes(item.id)))]; },
+  async getModels(item) { return [shapeModel(item.features, network.stops.filter(s => s.lines.includes(item.id)), { circular: true })]; },
   async getArrivals(stop, signal) {
     return parseMetroArrivals(await jsonRequest('metro', null, `arrivals?stop=${encodeURIComponent(stop.id)}`, { signal }));
   },

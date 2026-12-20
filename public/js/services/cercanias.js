@@ -1,5 +1,5 @@
 import { jsonRequest, createCache } from './transport.js';
-import { shapeModel } from './shapes.js';
+import { shapeModel, directedApproach } from './shapes.js';
 
 const cache = createCache();
 let network;
@@ -10,8 +10,10 @@ function isFreshTimestamp(value, now) {
 export function parseRenfeArrivals(positions, updates, stop, data, now = Date.now()) {
   const headerAt = Number(positions.header?.timestamp) * 1000;
   const updateAt = Number(updates.header?.timestamp) * 1000;
-  if (!isFreshTimestamp(headerAt, now)) throw new Error('Renfe vehicle positions are stale or have an invalid timestamp.');
   const updatesFresh = isFreshTimestamp(updateAt, now);
+  if (headerAt > now + MAX_CLOCK_SKEW_MS || updateAt > now + MAX_CLOCK_SKEW_MS) throw new Error('Renfe feeds have future timestamps.');
+  // Fresh trip updates remain useful when the separate vehicle feed is stale or omits a train.
+  if (!isFreshTimestamp(headerAt, now) && !updatesFresh) throw new Error('Renfe feeds are stale or have invalid timestamps.');
   const vehicles = new Map(positions.entity.filter(e => e.vehicle?.trip?.tripId).map(e => [e.vehicle.trip.tripId, e.vehicle]));
   const result = [];
   const entities = updatesFresh ? [...(updates.entity || [])] : [];
@@ -41,7 +43,7 @@ export function parseRenfeArrivals(positions, updates, stop, data, now = Date.no
       raw: hasEta ? `${Math.max(0, Math.ceil((time - now) / 60000))} min.` : 'Sin ETA publicada',
       arrivalAt: hasEta ? time : null, observedAt: updatesFresh ? updateAt : headerAt, programmed: false,
       position: valid ? { coords: [lon, lat], kind: 'gps', timestamp: positionAt, receivedAt: now } : null,
-      positionNote: 'No recent GPS position is available for this service', platform, vehicleLabel: label,
+      positionNote: !valid && !hasEta ? 'No recent GPS position is available for this service' : null, platform, vehicleLabel: label,
     });
   }
   return result.sort((a, b) => (a.arrivalAt ?? Infinity) - (b.arrivalAt ?? Infinity));
@@ -49,13 +51,13 @@ export function parseRenfeArrivals(positions, updates, stop, data, now = Date.no
 
 export const cercanias = {
   id: 'cercanias', name: 'Cercanías', short: 'Cercanías', color: '#8a2d78', ink: '#ffffff', glyph: 'train', symbol: 'C', kind: 'train', interval: 20000, speed: 45, preloadRoutes: true,
-  description: 'Renfe GPS with measurement time. Only trains whose trip serves the selected station are shown; ETA appears only when Renfe publishes it.',
+  description: 'Renfe GPS when available; otherwise the ETA and the published route are used to estimate the train position.',
   source: 'https://data.renfe.com/dataset/ubicacion-vehiculos',
   getNetwork: () => cache('network', 43200000, async () => {
     // GTFS is large: its Valencia subset is prepared by the isolated Renfe service.
     network = await jsonRequest('cercanias', null, 'network'); return network;
   }),
-  async getModels(item) { return [shapeModel(item.features, network.stops.filter(s => s.lines.includes(item.id)), { allowEstimate: false })]; },
+  async getModels(item) { return [shapeModel(item.features, network.stops.filter(s => s.lines.includes(item.id)), { circular: true })]; },
   async getArrivals(stop, signal) {
     const [positions, updates] = await Promise.all([
       jsonRequest('cercanias', 'https://gtfsrt.renfe.com/vehicle_positions.json', 'positions', { signal }),
@@ -63,5 +65,5 @@ export const cercanias = {
     ]);
     return parseRenfeArrivals(positions, updates, stop, network);
   },
-  getApproach: () => null,
+  getApproach: (models, stop, arrival) => arrival ? directedApproach(models, stop, arrival, network?.stops || []) : null,
 };

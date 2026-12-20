@@ -1,4 +1,4 @@
-import { measurePath, projectStop, distance, pointAt } from '../geo.js';
+import { measurePath, projectStop, distance, pointAt, positionOnApproach } from '../geo.js';
 
 export const normalizeName = text => String(text).normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase().replace(/[^a-z0-9]/g, '');
 
@@ -34,11 +34,17 @@ export function directedApproach(models, stop, arrival, networkStops) {
       if (offset === undefined) continue;
       for (const terminal of termini) {
         const target = path.anchors.get(terminal.id)?.[0];
-        if (target === undefined || Math.abs(target - offset) < 1) continue;
-        if (target > offset) choices.push({ path, offset });
-        else {
+        if (target === undefined) continue;
+        // A closed tram loop has no "behind" terminal: its published point order is
+        // the service direction and wrapping reaches the destination after one lap.
+        // Reversing it would invent a service that runs in the opposite direction.
+        if (path.circular) {
+          choices.push({ path, offset });
+        } else if (target > offset) {
+          choices.push({ path, offset });
+        } else if (target < offset) {
           const reversed = measurePath([...path.coords].reverse());
-          reversed.circular = path.circular;
+          reversed.circular = false;
           choices.push({ path: reversed, offset: path.length - offset });
         }
       }
@@ -46,7 +52,11 @@ export function directedApproach(models, stop, arrival, networkStops) {
   }
   if (!choices.length) return null;
   const first = choices[0];
-  const p = pointAt(first.path, Math.max(0, first.offset - 200));
-  if (choices.some(c => distance(p, pointAt(c.path, Math.max(0, c.offset - 200))) > 100)) return null;
+  const sample = choice => positionOnApproach(choice, 200) || pointAt(choice.path, choice.offset);
+  const p = sample(first);
+  if (!p || choices.some(choice => {
+    const other = sample(choice);
+    return !other || distance(p, other) > 100;
+  })) return null;
   return first;
 }

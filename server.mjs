@@ -54,6 +54,10 @@ export function createServer() {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const port = Number(process.env.PORT || 3000), host = process.env.HOST || '127.0.0.1';
+  const args = process.argv.slice(2);
+  const portIndex = args.indexOf('--port'), hostIndex = args.indexOf('--host');
+  const cliPort = portIndex >= 0 ? args[portIndex + 1] : null;
+  const cliHost = hostIndex >= 0 ? (args[hostIndex + 1]?.startsWith('--') || args[hostIndex + 1] === undefined ? '0.0.0.0' : args[hostIndex + 1]) : null;
+  const port = Number(cliPort || process.env.PORT || 3000), host = cliHost || process.env.HOST || '127.0.0.1';
   createServer().listen(port, host, () => console.log(`Transit map: http://${host}:${port}`));
 }

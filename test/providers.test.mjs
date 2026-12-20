@@ -5,6 +5,7 @@ import { parseAtmvArrivals } from '../public/js/services/atmv.js';
 import { parseRenfeArrivals } from '../public/js/services/cercanias.js';
 import { extractMapValue } from '../public/js/services/metro.js';
 import { shapeModel, directedApproach } from '../public/js/services/shapes.js';
+import { estimatePosition } from '../public/js/geo.js';
 import { reconcileArrivals } from '../public/js/arrivals.js';
 import { atmvURL } from '../services/atmv.mjs';
 import { dispatchProvider } from '../services/gateway.mjs';
@@ -101,6 +102,22 @@ test('Metro direction follows destination and refuses an unrecognized destinatio
   assert.equal(directedApproach([model], stops[1], { destination: 'Unknown' }, stops), null);
 });
 
+test('closed tram loops keep their published direction and wrap before the selected stop', () => {
+  const stops = [
+    { id: '1', name: 'Origen', coords: [-.40, 39.47] },
+    { id: '2', name: 'Centre', coords: [-.39, 39.47] },
+    { id: '3', name: 'Nord', coords: [-.39, 39.48] },
+  ];
+  const features = [{ geometry: { type: 'LineString', coordinates: [stops[0].coords, stops[1].coords, stops[2].coords, stops[0].coords] } }];
+  const model = shapeModel(features, stops, { circular: true });
+  assert.equal(model.paths[0].circular, true);
+  const approach = directedApproach([model], stops[0], { destination: 'Origen' }, stops);
+  assert.ok(approach, 'a loop can serve a destination equal to the selected stop');
+  assert.deepEqual(approach.path.coords[1], stops[1].coords, 'the loop is never reversed to reach a terminal');
+  const now = 100000;
+  assert.ok(estimatePosition(approach, { observedAt: now, arrivalAt: now + 60000, programmed: false }, now, 30));
+});
+
 function feeds() {
   const now = 2000000;
   const positions = { header: { timestamp: '2000' }, entity: [{ vehicle: { trip: { tripId: 'valencia' }, timestamp: '1990', stopId: 'B', position: { latitude: 39.47, longitude: -.38 }, vehicle: { id: '24001' } } }] };
@@ -120,6 +137,17 @@ test('Renfe uses trip stop order, excludes passed/unrelated stations, never inve
   const later = parseRenfeArrivals(positions, updates, { id: 'C' }, data, now)[0];
   assert.equal(later.arrivalAt, null);
   assert.equal(later.position.kind, 'gps');
+});
+
+test('Renfe keeps fresh ETAs when a train has no vehicle position', () => {
+  const { now, positions, updates, data } = feeds();
+  positions.entity = [];
+  const result = parseRenfeArrivals(positions, updates, { id: 'B' }, data, now);
+  assert.equal(result.length, 1);
+  assert.equal(result[0].position, null);
+  assert.equal(result[0].arrivalAt, 2120000);
+  positions.header.timestamp = String((now - 100000) / 1000);
+  assert.equal(parseRenfeArrivals(positions, updates, { id: 'B' }, data, now)[0].arrivalAt, 2120000, 'fresh trip updates survive a stale vehicle feed');
 });
 
 test('Renfe rejects stale feeds and positions, cancellations and skipped stops', () => {

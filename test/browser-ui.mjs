@@ -15,7 +15,11 @@ try {
   for (const viewport of viewports) {
     const page = await browser.newPage({ viewport, reducedMotion: 'reduce', hasTouch: true, isMobile: viewport.width <= 600, deviceScaleFactor: viewport.width <= 600 ? 3 : 1 });
     const errors = [];
+    let cercaniasMinutes = 0;
+    let cercaniasArrivalRequests = 0;
     page.on('pageerror', error => errors.push(error.message));
+    page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
+    page.on('response', response => { if (response.url().startsWith(base) && response.status() >= 400) errors.push(`${response.status()} ${response.url()}`); });
     await page.addInitScript(() => {
       let leaflet;
       Object.defineProperty(window, 'L', { configurable: true, get: () => leaflet, set(value) {
@@ -36,6 +40,21 @@ try {
         },
         clearWatch() {},
       } });
+      class MockNotification {
+        static permission = 'granted';
+        static async requestPermission() { return 'granted'; }
+        constructor(title, options) { this.title = title; this.options = options; window.__notifications = [...(window.__notifications || []), { title, options }]; }
+        close() {}
+      }
+      Object.defineProperty(window, 'Notification', { configurable: true, value: MockNotification });
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => window.__testHidden === true });
+      Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: {
+        register: async () => ({}),
+        ready: Promise.resolve({ async showNotification(title, options) {
+          window.__notifications = [...(window.__notifications || []), { title, options }];
+          window.__notificationSources = [...(window.__notificationSources || []), 'service-worker'];
+        } }),
+      } });
     });
     await page.route('**/*', async route => {
       const url = new URL(route.request().url());
@@ -51,8 +70,8 @@ try {
         return route.fulfill({ contentType: 'application/xml', body: '<estimacion><solo_parada><bus><linea>31</linea><destino>Port</destino><minutos>3 min.</minutos></bus></solo_parada></estimacion>' });
       }
       if (url.hostname === 'www.metrovalencia.es' || url.pathname.startsWith('/api/providers/metro/')) {
-        if (url.pathname.includes('consulta-mapas') || url.pathname.endsWith('/network')) return route.fulfill({ contentType: 'text/html', body: 'var datosMapaGeneral = { estaciones: [{"lng":-0.38,"lat":39.47},{"lng":-0.378,"lat":39.47}], infoEstaciones: [{"id":26,"nombre":"Facultats","lineas":[{"id":3,"color":"ed1222"},{"id":5,"color":"00aa88"}]},{"id":27,"nombre":"Alameda","lineas":[{"id":3,"color":"ed1222"}]}], lineas: {"3":[{"lng":-0.38,"lat":39.47},{"lng":-0.378,"lat":39.47}]}, coloresLineas: {"3":"ed1222"} };' });
-        return route.fulfill({ json: { html: '<div class="item--proximos"><span class="linea-3"></span><span class="nombre-estacion">Rafelbunyol</span><span class="estacion__espera">2 min</span></div>' } });
+        if (url.pathname.includes('consulta-mapas') || url.pathname.endsWith('/network')) return route.fulfill({ contentType: 'text/html', body: 'var datosMapaGeneral = { estaciones: [{"lng":-0.38,"lat":39.47},{"lng":-0.378,"lat":39.47},{"lng":-0.378,"lat":39.472}], infoEstaciones: [{"id":26,"nombre":"Facultats","lineas":[{"id":3,"color":"ed1222"},{"id":5,"color":"00aa88"}]},{"id":27,"nombre":"Alameda","lineas":[{"id":3,"color":"ed1222"}]},{"id":28,"nombre":"Rafelbunyol","lineas":[{"id":3,"color":"ed1222"}]}], lineas: {"3":[{"lng":-0.38,"lat":39.47},{"lng":-0.378,"lat":39.47},{"lng":-0.378,"lat":39.472},{"lng":-0.38,"lat":39.47}]}, coloresLineas: {"3":"ed1222"} };' });
+        return route.fulfill({ json: { html: '<div class="item--proximos"><span class="linea-3"></span><span class="nombre-estacion">Rafelbunyol</span><span class="estacion__espera">Pròxim</span></div>' } });
       }
       if (url.hostname === 'api.softoursistemas.com') {
         if (url.pathname.endsWith('/old/stops')) return route.fulfill({ json: [{ stop_code: 77, stop_name: 'Centre', stop_lon: -0.38, stop_lat: 39.47 }] });
@@ -62,11 +81,18 @@ try {
         if (url.pathname.includes('/shapes')) return route.fulfill({ json: { features: [], noServiceToday: true } });
         return route.fulfill({ json: { stops: [] } });
       }
+      if (url.hostname === 'gtfsrt.renfe.com') {
+        const now = Math.floor(Date.now() / 1000);
+        if (url.pathname.endsWith('vehicle_positions.json')) return route.fulfill({ json: { header: { timestamp: now }, entity: [] } });
+        cercaniasArrivalRequests++;
+        return route.fulfill({ json: { header: { timestamp: now }, entity: [{ tripUpdate: { trip: { tripId: 'trip1' }, stopTimeUpdate: [{ stopId: 'B', arrival: { time: now + cercaniasMinutes * 60 } }] } }] } });
+      }
       if (url.pathname.startsWith('/api/providers/cercanias/')) {
         const now = Math.floor(Date.now() / 1000);
-        if (url.pathname.endsWith('/network')) return route.fulfill({ json: { stops: [{ id: 'B', name: 'València Nord', coords: [-0.383, 39.471], lines: ['C1'] }], lines: [{ id: 'C1', name: 'C1', features: [] }], trips: { trip1: { line: 'C1', destination: 'Nord', stops: ['B'] } } } });
+        if (url.pathname.endsWith('/network')) return route.fulfill({ json: { stops: [{ id: 'A', name: 'Sagunt', coords: [-0.389, 39.471], lines: ['C1'] }, { id: 'B', name: 'València Nord', coords: [-0.383, 39.471], lines: ['C1'] }, { id: 'C', name: 'Nord', coords: [-0.379, 39.471], lines: ['C1'] }], lines: [{ id: 'C1', name: 'C1', features: [{ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: [[-0.389, 39.471], [-0.383, 39.471], [-0.379, 39.471]] } }] }], trips: { trip1: { line: 'C1', destination: 'Nord', stops: ['A', 'B', 'C'] } } } });
         if (url.pathname.endsWith('/positions')) return route.fulfill({ json: { header: { timestamp: now }, entity: [] } });
-        return route.fulfill({ json: { header: { timestamp: now }, entity: [] } });
+        cercaniasArrivalRequests++;
+        return route.fulfill({ json: { header: { timestamp: now }, entity: [{ tripUpdate: { trip: { tripId: 'trip1' }, stopTimeUpdate: [{ stopId: 'B', arrival: { time: now + cercaniasMinutes * 60 } }] } }] } });
       }
       if (url.pathname.startsWith('/api/providers/valenbisi/')) return route.fulfill({ json: { stations: [] } });
       if (url.hostname === 'tile.openstreetmap.org') return route.fulfill({ contentType: 'image/png', body: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aW1sAAAAASUVORK5CYII=', 'base64') });
@@ -95,6 +121,21 @@ try {
     await page.evaluate(() => { window.__appMap.stop(); window.__appMap.setView([39.47, -0.38], 17, { animate: false }); });
     await page.evaluate(() => Object.values(window.__appMap._layers).find(layer => layer._stopLabel?.stop.id === '167').fire('click'));
     await page.waitForFunction(() => document.querySelector('#stop-name')?.textContent === 'Centre');
+    await page.locator('#stop-favorite').click();
+    assert.equal(await page.locator('#stop-favorite').getAttribute('aria-pressed'), 'true', 'selected stop is saved to the local routine');
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('enruta-profile-v1')).favorites[0].id), '167');
+    await page.locator('#lines-toggle').click();
+    await page.locator('#favorite-filter-map').check();
+    await page.locator('#lines-close').click();
+    assert.equal(await page.evaluate(() => Object.values(window.__appMap._layers).filter(layer => layer._stopLabel?.provider.id === 'emt').length), 1, 'routine filter leaves only saved stops on the map');
+    assert.equal(await page.locator('#favorite-filter-quick').getAttribute('aria-pressed'), 'true', 'quick favorite control stays synchronized with layer settings');
+    await page.locator('#search').fill('Mercat');
+    await page.locator('#search-results').getByText('No encontramos esa parada.').waitFor();
+    await page.locator('#search').fill('');
+    await page.locator('#favorite-filter-quick').click();
+    assert.equal(await page.locator('#favorite-filter-quick').getAttribute('aria-pressed'), 'false', 'quick favorite control disables filtering without opening a panel');
+    assert.equal(await page.locator('#favorite-filter-map').isChecked(), false, 'quick favorite control updates the layer checkbox');
+    assert.equal(await page.evaluate(() => Object.values(window.__appMap._layers).filter(layer => layer._stopLabel?.provider.id === 'emt').length), 2, 'all stops return when quick filtering is disabled');
     if (viewport.width <= 600) {
       const handle = await page.locator('#sheet-handle').boundingBox();
       const initialSheet = await page.locator('#sheet').evaluate(element => ({ height: element.getBoundingClientRect().height, bottom: element.getBoundingClientRect().bottom }));
@@ -130,6 +171,8 @@ try {
     });
     assert.equal(markerOpacity['Metrovalencia · Facultats'], 1, 'selected station remains prominent');
     assert.equal(markerOpacity['Metrovalencia · Alameda'], .38, 'other stations retain reduced opacity');
+    await page.locator('.bus-icon-metro[data-position-kind="estimated"]').waitFor();
+    assert.match(await page.locator('[data-position-note]').first().textContent(), /Estimación/, 'closed metro loop produces an ETA-based vehicle');
     await page.waitForTimeout(500);
     await page.evaluate(() => { window.__appMap.stop(); window.__appMap.setZoom(18, { animate: false }); });
     assert.equal(await page.locator('.stop-map-label:visible').count(), 0, 'selected tooltip stays hidden at close zoom');
@@ -162,7 +205,7 @@ try {
     await page.locator('#lines-toggle').click();
     await page.locator('#context-stops').check();
     await page.locator('#lines-close').click();
-    await page.locator('.provider-stop-cercanias').waitFor();
+    await page.locator('.provider-stop-cercanias').first().waitFor();
     await page.waitForTimeout(400);
     await page.evaluate(() => { window.__appMap.stop(); window.__appMap.setView([39.471, -0.383], 17, { animate: false }); });
     const contextLabel = page.locator('.stop-map-label').filter({ hasText: 'València Nord' });
@@ -189,6 +232,8 @@ try {
     await page.locator('[data-provider="cercanias"]').click();
     await page.locator('#search').fill('València Nord');
     await page.locator('[data-stop="B"]').click();
+    await page.locator('.bus-icon-train[data-position-kind="estimated"]').waitFor();
+    assert.match(await page.locator('[data-position-note]').first().textContent(), /Estimación/, 'Renfe ETA creates a train when no GPS entity exists');
     assert.equal(await page.locator('.stop-map-label:visible').count(), 0, 'selected rail stop has no map tooltip');
     await page.evaluate(() => window.__appMap.setBearing(35));
     const stationOffset = await page.evaluate(() => {
@@ -217,6 +262,30 @@ try {
     await page.locator('#orient').click();
     await page.waitForFunction(() => Math.abs(window.__appMap.getBearing()) < .5);
     await page.locator('#settings-open').click();
+    assert.equal(await page.locator('#favorite-list [data-open-favorite]').count(), 1, 'saved stop is manageable from settings');
+    cercaniasMinutes = 1;
+    await page.locator('#notifications').check();
+    assert.equal(await page.locator('#notifications').isChecked(), true, 'arrival alerts can be enabled');
+    await page.locator('#settings').locator('form button').click();
+    if (viewport.width <= 600) await page.locator('#stop-panel-toggle').click();
+    await page.locator('#refresh').click();
+    await page.waitForFunction(() => window.__notifications?.length === 1);
+    assert.match(await page.evaluate(() => window.__notifications[0].options.body), /C1.*València Nord/, 'one-minute alert identifies the train and stop');
+    assert.equal(await page.evaluate(() => window.__notificationSources[0]), 'service-worker', 'arrival alerts use persistent system notifications');
+    assert.match(await page.evaluate(() => window.__notifications[0].options.data.url), /provider=cercanias&stop=B/, 'notification opens the selected provider and stop');
+    await page.locator('#settings-open').click();
+    await page.locator('#notifications').uncheck();
+    await page.evaluate(() => { window.__testHidden = true; document.dispatchEvent(new Event('visibilitychange')); });
+    await page.locator('#notifications').check();
+    await page.waitForFunction(() => window.__notifications?.length === 2);
+    assert.equal(await page.evaluate(() => window.__notificationSources[1]), 'service-worker', 'minimized app still emits a system notification');
+    await page.locator('#settings').locator('form button').click();
+    const hiddenRequests = cercaniasArrivalRequests;
+    await page.locator('#refresh').click();
+    await page.waitForTimeout(200);
+    assert.ok(cercaniasArrivalRequests > hiddenRequests, 'arrival polling continues while minimized when alerts are enabled');
+    await page.evaluate(() => { window.__testHidden = false; document.dispatchEvent(new Event('visibilitychange')); });
+    await page.locator('#settings-open').click();
     await page.locator('#language').selectOption('en');
     assert.equal(await page.locator('html').getAttribute('lang'), 'en', 'language selection updates the document language');
     assert.equal(await page.locator('#settings-title').textContent(), 'Settings', 'settings labels switch to English');
@@ -225,7 +294,24 @@ try {
     assert.match(await page.locator('.stop-code').textContent(), /^Stop B · /, 'selected stop details switch to English');
     await page.locator('#language').selectOption('es');
     assert.equal(await page.locator('#settings-title').textContent(), 'Ajustes', 'Spanish can be restored without reloading');
+    await page.locator('#theme [data-theme-value="dark"]').click();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark', 'dark theme applies immediately');
+    assert.equal(await page.locator('#theme [data-theme-value="dark"]').getAttribute('aria-pressed'), 'true', 'visual theme control exposes its selected state');
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('enruta-settings')).theme), 'dark', 'theme preference is persisted');
+    await page.locator('#theme [data-theme-value="system"]').click();
+    assert.equal(await page.locator('#theme [data-theme-value="system"]').getAttribute('aria-pressed'), 'true', 'system theme can be selected from the visual control');
+    assert.equal(await page.locator('#theme').evaluate(group => {
+      const bounds = group.getBoundingClientRect();
+      return [...group.querySelectorAll('button')].every(button => {
+        const rect = button.getBoundingClientRect();
+        return rect.left >= bounds.left && rect.right <= bounds.right && button.scrollWidth <= button.clientWidth + 1;
+      });
+    }), true, 'all visual theme options fit within the segmented control');
+    await page.screenshot({ path: new URL(`../test-results/routine-settings-light-${viewport.width}.png`, import.meta.url).pathname });
+    await page.locator('#theme [data-theme-value="dark"]').click();
+    await page.screenshot({ path: new URL(`../test-results/routine-settings-dark-${viewport.width}.png`, import.meta.url).pathname });
     await page.locator('#settings').locator('form button').click();
+    await page.screenshot({ path: new URL(`../test-results/routine-dark-${viewport.width}.png`, import.meta.url).pathname });
     assert.deepEqual(errors, [], 'no browser exceptions');
     await page.close();
   }

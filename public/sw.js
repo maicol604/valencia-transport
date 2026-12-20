@@ -1,13 +1,13 @@
-const VERSION = 'enruta-v2';
+const VERSION = 'enruta-v4';
 const TILE_CACHE = 'enruta-tiles-v1';
 const TILE_META = 'enruta-tile-meta-v1';
 const TILE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
-const TILE_LIMIT = 900;
+const TILE_LIMIT = 1600;
 const SHELL = [
   './', './index.html', './styles.css', './manifest.webmanifest',
   './vendor/map-runtime.js', './vendor/leaflet-rotate.js', './vendor/leaflet/leaflet.css',
   './icons/icon.svg', './icons/icon-192.png', './icons/apple-touch-icon.png',
-  './js/app.js', './js/api.js', './js/arrivals.js', './js/geo.js', './js/icons.js',
+  './js/app.js', './js/api.js', './js/arrivals.js', './js/geo.js', './js/icons.js', './js/i18n.js', './js/profile.js',
   './js/services/index.js', './js/services/transport.js', './js/services/shapes.js',
   './js/services/emt.js', './js/services/emt-api.js', './js/services/atmv.js',
   './js/services/metro.js', './js/services/cercanias.js', './js/services/valenbisi.js',
@@ -34,6 +34,20 @@ self.addEventListener('fetch', event => {
   event.respondWith(networkFirst(request));
 });
 
+self.addEventListener('notificationclick', event => {
+  event.notification.close();
+  const target = new URL(event.notification.data?.url || './', self.location.href);
+  if (target.origin !== self.location.origin) target.href = self.location.href;
+  event.waitUntil(self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(async windows => {
+    const client = windows.find(window => new URL(window.url).origin === target.origin);
+    if (client) {
+      if ('navigate' in client) await client.navigate(target.href);
+      return client.focus();
+    }
+    return self.clients.openWindow(target.href);
+  }));
+});
+
 function isValenciaTile(url) {
   const match = /^\/(\d+)\/(\d+)\/(\d+)\.png$/.exec(url.pathname);
   if (!match) return false;
@@ -43,7 +57,8 @@ function isValenciaTile(url) {
   const longitude = tileX => tileX / count * 360 - 180;
   const latitude = tileY => Math.atan(Math.sinh(Math.PI * (1 - 2 * tileY / count))) * 180 / Math.PI;
   const west = longitude(x), east = longitude(x + 1), north = latitude(y), south = latitude(y + 1);
-  return east >= -.47 && west <= -.29 && north >= 39.34 && south <= 39.57;
+  // Valencia province and the commuter-rail area, not just the city centre.
+  return east >= -1.35 && west <= .05 && north >= 38.65 && south <= 40.05;
 }
 
 function tileMetaKey(request) {
